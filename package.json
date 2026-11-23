@@ -1,0 +1,57 @@
+{
+    "name": "@orboni/vendure-plugin",
+    "version": "1.0.0",
+    "description": "Crypto payments for Vendure: USDT, USDC, Bitcoin and more, paid straight to your own wallets through Orboni's payment page.",
+    "keywords": [
+        "vendure",
+        "vendure-plugin",
+        "vendure-payment",
+        "orboni",
+        "crypto",
+        "payments",
+        "usdt",
+        "usdc",
+        "bitcoin",
+        "payment-gateway"
+    ],
+    "homepage": "https://orboni.com/docs/vendure",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/orboni/vendure-plugin-orboni.git"
+    },
+    "bugs": "https://github.com/orboni/vendure-plugin-orboni/issues",
+    "license": "MIT",
+    "author": "Orboni <support@orboni.com>",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "files": [
+        "dist",
+        "README.md",
+        "CHANGELOG.md",
+        "LICENSE"
+    ],
+    "engines": {
+        "node": ">=20"
+    },
+    "scripts": {
+        "build": "rm -rf dist && tsc -p tsconfig.json",
+        "test": "npm run build && node --test test/*.test.js",
+        "prepublishOnly": "npm test"
+    },
+    "dependencies": {
+        "body-parser": "^2.2.0",
+        "graphql-tag": "^2.12.6",
+        "orboni": "^1.0.0"
+    },
+    "peerDependencies": {
+        "@nestjs/common": "*",
+        "@nestjs/graphql": "*",
+        "@vendure/core": "^3.0.0"
+    },
+    "devDependencies": {
+        "@types/body-parser": "^1.19.5",
+        "@types/node": "^22.0.0",
+        "@vendure/core": "3.8.2",
+        "typescript": "^5.6.0"
+    }
+}

@@ -1,6 +1,6 @@
 {
     "name": "@orboni/vendure-plugin",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "description": "Crypto payments for Vendure: USDT, USDC, Bitcoin and more, paid straight to your own wallets through Orboni's payment page.",
     "keywords": [
         "vendure",

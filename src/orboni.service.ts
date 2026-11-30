@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import {
     ActiveOrderService,
+    ChannelService,
     CreatePaymentErrorResult,
     CreatePaymentResult,
     CreateRefundResult,
@@ -20,7 +21,7 @@ import {
     TransactionalConnection,
     UserInputError,
 } from '@vendure/core';
-import { HistoryEntryType } from '@vendure/common/lib/generated-types';
+import { HistoryEntryType, SortOrder } from '@vendure/common/lib/generated-types';
 import { Orboni, OrboniError } from 'orboni';
 import type { CheckoutSession, CheckoutSessionCreateParams } from 'orboni';
 import { HANDLER_CODE, loggerCtx, ORBONI_PLUGIN_OPTIONS, OrboniPluginOptions } from './constants';
@@ -58,10 +59,31 @@ const LIVE_PAYMENT_STATES = ['Created', 'Authorized', 'Settled'];
 /** An open page is sent again only with this long still to run (seconds). */
 const REUSE_MIN_SECONDS = 300;
 
+const REVERSED_EVENT = 'checkout.session.payment_reversed';
+
+/** The check lists the sessions paid, on their way or held this long back (seconds)… */
+const LISTED_SECONDS = 3 * 24 * 3600;
+/** …reads an authorized payment again after this long (ms), until it is settled or 30 days old… */
+const AUTHORIZED_RECHECK_MS = 50 * 60 * 1000;
+const AUTHORIZED_DAYS = 30;
+/** …and a settled one every six hours for two days, so money that left the chain is seen without its webhook. */
+const SETTLED_RECHECK_MS = 6 * 3600 * 1000;
+const SETTLED_DAYS = 2;
+/** At most this many sessions read one by one in a check. */
+const CHECK_READS = 100;
+
+/** Databases whose rows can be locked; SQLite writes one transaction at a time anyway. */
+const ROW_LOCKS = ['postgres', 'mysql', 'mariadb', 'cockroachdb', 'mssql', 'oracle'];
+
+/** The first words of the note left when money that paid an order left the chain. */
+const LEFT_THE_CHAIN = 'Orboni: money that paid this order left the chain';
+
 @Injectable()
 export class OrboniService {
-    /** Work on one order at a time, so a webhook and the buyer's return never record one payment twice. */
+    /** Work on one order at a time in this process; the order's row is locked too, for the other processes. */
     private readonly locks = new Map<string, Promise<unknown>>();
+    /** When the check last read each recorded payment, in this process. */
+    private readonly lastRead = new Map<string, number>();
 
     constructor(
         @Inject(ORBONI_PLUGIN_OPTIONS) private readonly options: OrboniPluginOptions,
@@ -71,6 +93,7 @@ export class OrboniService {
         private readonly historyService: HistoryService,
         private readonly requestContextService: RequestContextService,
         private readonly connection: TransactionalConnection,
+        private readonly channelService: ChannelService,
     ) {}
 
     /**
@@ -188,6 +211,8 @@ export class OrboniService {
                 errorMessage: 'The order\'s total changed after its payment page was opened, so this payment does not pay it. The store will be in touch about it.',
             };
         }
+        // The webhook, the check and the buyer's return may come at once, in other processes.
+        await this.lockOrder(ctx, order.id);
         if (await this.recorded(ctx, order, session.id)) {
             throw new UserInputError('This payment is already recorded on the order.');
         }
@@ -315,48 +340,229 @@ export class OrboniService {
             return { status: 200, body: 'Not this store\'s.' };
         }
 
-        return this.locked(code, () =>
-            this.connection.withTransaction(ctx, async (tx) => {
-                const order = await this.orderService.findOneByCode(tx, code);
-                if (!order) {
-                    return { status: 200, body: 'No such order.' };
-                }
-                await this.apply(tx, order, method, event.type, session);
+        try {
+            const found = await this.record(ctx, code, method, event.type, session);
 
-                return { status: 200, body: 'Ok' };
-            }),
-        );
+            return { status: 200, body: found ? 'Ok' : 'No such order.' };
+        } catch (error) {
+            // Nothing of it was kept (one transaction): Orboni sends the event again.
+            Logger.error(`Session ${session.id} of order ${code} was not recorded, Orboni sends it again: ${(error as Error).message}`, loggerCtx);
+
+            return { status: 503, body: 'Not recorded; send it again.' };
+        }
+    }
+
+    /**
+     * Payments whose webhook was lost or failed, read back from Orboni: every
+     * Orboni payment method of every channel lists its sessions paid, on their
+     * way or held in the last three days, and records those Vendure does not
+     * have; an authorized payment is read again until it is settled, a
+     * settled one every six hours for two days (money that left the chain).
+     * Run by the plugin's scheduled task (Vendure 3.3+, with a scheduler such
+     * as DefaultSchedulerPlugin); call it from a job of your own otherwise.
+     * One session that cannot be recorded stops no other.
+     */
+    async checkPayments(): Promise<string> {
+        const now = Date.now();
+        const tally: Tally = { read: 0, recorded: 0, retry: 0 };
+        const base = await this.requestContextService.create({ apiType: 'admin' });
+        for (const channel of (await this.channelService.findAll(base)).items) {
+            const ctx = await this.requestContextService.create({ apiType: 'admin', channelOrToken: channel.token });
+            if (ctx.channel.token !== channel.token) {
+                continue;
+            }
+            const methods = (await this.paymentMethodService.findAll(ctx)).items.filter((m) => m.handler.code === HANDLER_CODE && m.enabled);
+            for (const method of methods) {
+                let client: Orboni;
+                try {
+                    client = this.client(this.argsOf(method));
+                } catch {
+                    continue;
+                }
+                await this.checkListed(ctx, client, method, now, tally);
+                await this.checkRecorded(ctx, client, method, now, tally);
+            }
+        }
+        for (const [key, at] of this.lastRead) {
+            if (now - at > SETTLED_DAYS * 24 * 3600 * 1000 + SETTLED_RECHECK_MS) {
+                this.lastRead.delete(key);
+            }
+        }
+
+        return `read ${tally.read}, recorded ${tally.recorded}, ${tally.retry} to try again`;
+    }
+
+    /** Sessions of this method paid, on their way or held lately that Vendure has not recorded as Orboni has them. */
+    private async checkListed(ctx: RequestContext, client: Orboni, method: PaymentMethod, now: number, tally: Tally): Promise<void> {
+        const since = Math.floor(now / 1000) - LISTED_SECONDS;
+        for (const paymentStatus of ['paid', 'processing', 'held'] as const) {
+            let sessions: CheckoutSession[];
+            try {
+                sessions = await client.checkout.sessions
+                    .list({ payment_status: paymentStatus, created: { gte: since }, limit: 100 })
+                    .autoPagingToArray({ limit: 300 });
+                tally.read++;
+            } catch (error) {
+                Logger.warn(`The check could not list ${paymentStatus} sessions of ${method.code}: ${(error as Error).message}`, loggerCtx);
+                tally.retry++;
+                continue;
+            }
+            for (const session of sessions) {
+                const code = session.client_reference_id;
+                if (!code || session.metadata?.vendure_channel !== ctx.channel.token || session.metadata?.vendure_payment_method !== method.code) {
+                    continue;
+                }
+                const payments = await this.connection
+                    .getRepository(ctx, Payment)
+                    .find({ where: { transactionId: session.id, method: method.code } });
+                const live = payments.find((p) => LIVE_PAYMENT_STATES.includes(p.state));
+                if (live) {
+                    if (live.state === 'Settled' || paymentState(session) !== 'Settled') {
+                        continue;
+                    }
+                } else if (payments.some((p) => p.state === 'Declined') || (await this.refused(ctx, code, session.id))) {
+                    // Vendure said no once, and the order says why: asking again every run changes nothing.
+                    continue;
+                }
+                await this.checkOne(ctx, code, method, session, tally);
+            }
+        }
+    }
+
+    /** This method's payments in Vendure: authorized ones until settled, settled ones for two days. */
+    private async checkRecorded(ctx: RequestContext, client: Orboni, method: PaymentMethod, now: number, tally: Tally): Promise<void> {
+        const payments = await this.connection
+            .getRepository(ctx, Payment)
+            .createQueryBuilder('payment')
+            .innerJoinAndSelect('payment.order', 'order')
+            .innerJoin('order.channels', 'channel', 'channel.id = :channelId', { channelId: ctx.channelId })
+            .where('payment.method = :method', { method: method.code })
+            .andWhere(
+                '((payment.state = :authorized AND payment.createdAt > :authorizedSince) OR (payment.state = :settled AND payment.updatedAt > :settledSince))',
+                {
+                    authorized: 'Authorized',
+                    authorizedSince: new Date(now - AUTHORIZED_DAYS * 24 * 3600 * 1000),
+                    settled: 'Settled',
+                    settledSince: new Date(now - SETTLED_DAYS * 24 * 3600 * 1000),
+                },
+            )
+            .orderBy('payment.id', 'ASC')
+            .getMany();
+        for (const payment of payments) {
+            if (!/^cs_(live|test)_\w+$/.test(payment.transactionId ?? '')) {
+                continue;
+            }
+            const key = `${ctx.channel.token}:${payment.id}`;
+            const every = payment.state === 'Authorized' ? AUTHORIZED_RECHECK_MS : SETTLED_RECHECK_MS;
+            if (now - (this.lastRead.get(key) ?? 0) < every) {
+                continue;
+            }
+            if (tally.read >= CHECK_READS) {
+                return;
+            }
+            this.lastRead.set(key, now);
+            let session: CheckoutSession;
+            try {
+                session = await client.checkout.sessions.retrieve(payment.transactionId);
+                tally.read++;
+            } catch (error) {
+                Logger.warn(`The check could not read ${payment.transactionId}: ${(error as Error).message}`, loggerCtx);
+                this.lastRead.delete(key);
+                tally.retry++;
+                continue;
+            }
+            await this.checkOne(ctx, payment.order.code, method, session, tally);
+        }
+    }
+
+    /** Whether the order's newest note about this session says Vendure would not take its payment. */
+    private async refused(ctx: RequestContext, code: string, sessionId: string): Promise<boolean> {
+        const order = await this.orderService.findOneByCode(ctx, code, []);
+
+        return !!order && !!(await this.lastNote(ctx, order, sessionId))?.startsWith(`Orboni: session ${sessionId} is paid, but`);
+    }
+
+    private async checkOne(ctx: RequestContext, code: string, method: PaymentMethod, session: CheckoutSession, tally: Tally): Promise<void> {
+        try {
+            if (await this.record(ctx, code, method, '', session)) {
+                tally.recorded++;
+            }
+        } catch (error) {
+            Logger.error(`The check could not record ${session.id} on order ${code}; the next check tries again: ${(error as Error).message}`, loggerCtx);
+            tally.retry++;
+        }
+    }
+
+    /**
+     * Applies a session to its order in one transaction, the order's row
+     * locked: all of it is kept, or none. False when the channel has no such
+     * order; throws when it is to be tried again.
+     */
+    private async record(ctx: RequestContext, code: string, method: PaymentMethod, type: string, session: CheckoutSession): Promise<boolean> {
+        return this.locked(code, async () => {
+            const found = await this.orderService.findOneByCode(ctx, code, []);
+            if (!found) {
+                return false;
+            }
+            await this.connection.withTransaction(ctx, async (tx) => {
+                // First in the transaction: what is read after it is what the other processes committed.
+                await this.lockOrder(tx, found.id);
+                const order = (await this.orderService.findOne(tx, found.id, [])) ?? found;
+                await this.apply(tx, order, method, type, session);
+            });
+
+            return true;
+        });
     }
 
     private async apply(ctx: RequestContext, order: Order, method: PaymentMethod, type: string, session: CheckoutSession): Promise<void> {
-        if (type === 'checkout.session.payment_reversed') {
-            await this.note(
-                ctx,
-                order,
-                `Orboni: money that paid this order left the chain (session ${session.id}). Do not ship it until the Orboni dashboard shows it paid again.`,
-            );
-
-            return;
+        const paidNow = session.status === 'complete' && session.payment_status === 'paid';
+        const existing = await this.recorded(ctx, order, session.id);
+        if (!paidNow && (type === REVERSED_EVENT || session.review_reason === 'reversed')) {
+            if (existing || type === REVERSED_EVENT) {
+                await this.noteOnce(
+                    ctx,
+                    order,
+                    session.id,
+                    `${LEFT_THE_CHAIN} (session ${session.id}). Do not ship it until the Orboni dashboard shows it paid again.`,
+                );
+            }
+            if (existing) {
+                return;
+            }
+        }
+        if (existing && paidNow && (await this.lastNote(ctx, order, session.id))?.startsWith(LEFT_THE_CHAIN)) {
+            await this.note(ctx, order, `Orboni: session ${session.id} is paid in full again.`);
         }
         const state = paymentState(session);
         if (!state) {
             return;
         }
-        const existing = await this.recorded(ctx, order, session.id);
         if (existing) {
             if (existing.state === 'Authorized' && state === 'Settled') {
                 const settled = await this.orderService.settlePayment(ctx, existing.id);
                 if (!(settled instanceof Payment)) {
-                    Logger.error(`Payment ${existing.id} of order ${order.code} was not settled: ${settled.message}`, loggerCtx);
+                    if (String(settled.errorCode) === 'SETTLE_PAYMENT_ERROR') {
+                        // Orboni read it otherwise just then: the whole of it is tried again.
+                        throw new Error(`payment ${existing.id} was not settled: ${settled.message}`);
+                    }
+                    const reason = ('transitionError' in settled && settled.transitionError) || settled.message;
+                    Logger.error(`Payment ${existing.id} of order ${order.code} was not settled: ${reason}`, loggerCtx);
+                    await this.noteOnce(ctx, order, session.id, `Orboni: session ${session.id} is paid, but its payment could not be settled: ${reason}`);
                 }
             }
 
             return;
         }
-        if (order.state === 'AddingItems' || order.state === 'ArrangingShipping' as string) {
+        if (order.state === 'AddingItems' || order.state === ('ArrangingShipping' as string)) {
             const moved = await this.orderService.transitionToState(ctx, order.id, 'ArrangingPayment');
             if (moved instanceof OrderStateTransitionError) {
-                await this.note(ctx, order, `Orboni: session ${session.id} is paid, but the order could not take the payment: ${moved.transitionError || moved.message}`);
+                await this.noteOnce(
+                    ctx,
+                    order,
+                    session.id,
+                    `Orboni: session ${session.id} is paid, but the order could not take the payment: ${moved.transitionError || moved.message}`,
+                );
 
                 return;
             }
@@ -364,18 +570,50 @@ export class OrboniService {
         const added = await this.orderService.addPaymentToOrder(ctx, order.id, { method: method.code, metadata: { sessionId: session.id } });
         if (!(added instanceof Order)) {
             const reason = 'paymentErrorMessage' in added && added.paymentErrorMessage ? added.paymentErrorMessage : added.message;
+            if (String(added.errorCode) === 'PAYMENT_FAILED_ERROR') {
+                // Orboni could not be read just then: the whole of it is tried again.
+                throw new Error(`not recorded on order ${order.code}: ${reason}`);
+            }
             Logger.error(`Session ${session.id} was not recorded on order ${order.code}: ${reason}`, loggerCtx);
-            await this.note(ctx, order, `Orboni: session ${session.id} is paid, but it was not recorded on the order: ${reason}`);
+            await this.noteOnce(ctx, order, session.id, `Orboni: session ${session.id} is paid, but it was not recorded on the order: ${reason}`);
         }
     }
 
-    /** The payment of this session already on the order, if any. */
+    /**
+     * The payment of this session already on the order, if any, as the other
+     * processes committed it. Called with the order's row locked: where rows
+     * can be locked it is read outside this transaction, since MySQL's
+     * repeatable read would show the snapshot Vendure's first read of the
+     * request took, before the lock. A locking read would see it too, but
+     * locks the gaps of the payments' index, where two new orders' payments
+     * wait on each other.
+     */
     private async recorded(ctx: RequestContext, order: Order, sessionId: string): Promise<Payment | undefined> {
-        const payments = await this.connection
-            .getRepository(ctx, Payment)
-            .find({ where: { order: { id: order.id }, transactionId: sessionId } });
+        const repository = this.rowLocks() ? this.connection.rawConnection.getRepository(Payment) : this.connection.getRepository(ctx, Payment);
+        const payments = await repository.find({ where: { order: { id: order.id }, transactionId: sessionId } });
 
         return payments.find((p) => LIVE_PAYMENT_STATES.includes(p.state));
+    }
+
+    /** Locks the order's row until the transaction ends, where the database can (a call outside a transaction locks nothing). */
+    private async lockOrder(ctx: RequestContext, orderId: Order['id']): Promise<void> {
+        if (!this.rowLocks()) {
+            return;
+        }
+        const query = this.connection
+            .getRepository(ctx, Order)
+            .createQueryBuilder('order')
+            .select('order.id')
+            .where('order.id = :orderId', { orderId })
+            .setLock('pessimistic_write');
+        await lockedOrPlain(
+            () => query.getRawOne(),
+            async () => undefined,
+        );
+    }
+
+    private rowLocks(): boolean {
+        return ROW_LOCKS.includes(String(this.connection.rawConnection.options.type));
     }
 
     /** What payments already cover of the order. */
@@ -417,6 +655,26 @@ export class OrboniService {
         return new Orboni(key, this.options.apiUrl ? { baseUrl: this.options.apiUrl } : {});
     }
 
+    /** The newest of the order's notes that names this session. */
+    private async lastNote(ctx: RequestContext, order: Order, sessionId: string): Promise<string | null> {
+        const history = await this.historyService.getHistoryForOrder(ctx, order.id, false, { sort: { createdAt: SortOrder.DESC }, take: 100 });
+        for (const entry of history.items) {
+            const note = (entry.data as { note?: unknown } | undefined)?.note;
+            if (entry.type === HistoryEntryType.ORDER_NOTE && typeof note === 'string' && note.includes(sessionId)) {
+                return note;
+            }
+        }
+
+        return null;
+    }
+
+    /** A note, unless the order's newest note about this session says the same: the check and the webhook come again. */
+    private async noteOnce(ctx: RequestContext, order: Order, sessionId: string, note: string): Promise<void> {
+        if ((await this.lastNote(ctx, order, sessionId)) !== note) {
+            await this.note(ctx, order, note);
+        }
+    }
+
     private async note(ctx: RequestContext, order: Order, note: string): Promise<void> {
         await this.historyService.createHistoryEntryForOrder(
             { ctx, orderId: order.id, type: HistoryEntryType.ORDER_NOTE, data: { note } },
@@ -448,6 +706,24 @@ export class OrboniService {
                 this.locks.delete(key);
             }
         }
+    }
+}
+
+interface Tally {
+    read: number;
+    recorded: number;
+    retry: number;
+}
+
+/** A locking read; outside a transaction TypeORM refuses the lock, and the plain read is made instead. */
+async function lockedOrPlain<T>(locked: () => Promise<T>, plain: () => Promise<T>): Promise<T> {
+    try {
+        return await locked();
+    } catch (error) {
+        if ((error as Error | undefined)?.name === 'PessimisticLockTransactionRequiredError') {
+            return plain();
+        }
+        throw error;
     }
 }
 

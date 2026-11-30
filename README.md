@@ -23,6 +23,8 @@ export const config: VendureConfig = {
 };
 ```
 
+The plugin adds a scheduled task, `orboni-check-payments`, that records what a lost or failed webhook left out (below). Vendure 3.3 and later run it in the worker every 15 minutes when a scheduler is set up, as new projects have it: `DefaultSchedulerPlugin.init()` among the plugins. On Vendure before 3.3, call `OrboniService.checkPayments()` every 15 minutes from a job of your own.
+
 ## Set it up
 
 1. In the Orboni dashboard, set the wallets you want to be paid to under Wallets, and copy a secret key under Developers → API keys — a test key (`sk_test_…`) first.
@@ -63,16 +65,18 @@ mutation {
 | Part paid | `partially_paid` | Nothing recorded; the payment page asks the buyer for the rest |
 | Back before paying | `open, unpaid` | Nothing recorded, the buyer told so |
 | Ran out unpaid | `expired` | Nothing recorded |
-| Money that paid it left the chain | `payment_reversed` | A private note on the order not to ship it until the dashboard shows it paid again |
+| Money that paid it left the chain | `payment_reversed` | A private note on the order not to ship it until the dashboard shows it paid again, and another when it is paid in full again; the scheduled task sees it too when its webhook is lost |
 
 The plugin reads every payment back from Orboni with your key before Vendure records it, so a webhook sent twice, late or out of order changes nothing, and a storefront cannot record a payment that is not there. An order taken back to AddingItems and changed gets a new page for its new total, and the old one is closed.
+
+A payment Vendure could not save whole is saved on the next try: the payment, the order's state and its history are saved together, and the webhook is answered 503 until they are, so Orboni sends it again. Every 15 minutes the scheduled task lists the sessions paid, on their way or held in the last three days and records those Vendure does not have, settles an Authorized payment that became final, and for two days reads a paid order again, so money that left the chain is seen without its webhook. One order it cannot save keeps no other waiting. A payment Vendure declines (the order's total changed after its page opened) or cannot take (the order was cancelled) gets one note on the order, however often it is read again.
 
 ## Good to know
 
 - The currency: the order's own — US dollars, euros, pounds, yen and 30-odd more. In a currency Orboni does not take, the intent fails with a reason.
 - The least an order may be is worth $1.00; below it the intent fails with Orboni's reason.
 - Refunds: the money is in your wallet, so send it back from there, then refund the payment in Vendure: it is recorded in Orboni, and nothing moves by itself.
-- Several channels, or several Vendure servers, can share one Orboni project: each channel adds its own endpoint and acts only on its own orders.
+- Several channels, or several Vendure servers, can share one Orboni project: each channel adds its own endpoint and acts only on its own orders. While a payment is recorded the order's row is locked (PostgreSQL, MySQL, MariaDB), so the webhook on two servers and the buyer's return at once record it once.
 - What is sent: the order's outstanding amount and currency, its code, id and lines, the customer's email and the request's language. No address or phone number.
 
 ## Licence

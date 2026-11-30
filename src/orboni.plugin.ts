@@ -1,7 +1,8 @@
-import { PluginCommonModule, Type, VendurePlugin } from '@vendure/core';
+import * as core from '@vendure/core';
+import { Logger, PluginCommonModule, Type, VendurePlugin } from '@vendure/core';
 import { raw } from 'body-parser';
 import { gql } from 'graphql-tag';
-import { ORBONI_PLUGIN_OPTIONS, OrboniPluginOptions, WEBHOOK_ROUTE } from './constants';
+import { loggerCtx, ORBONI_PLUGIN_OPTIONS, OrboniPluginOptions, WEBHOOK_ROUTE } from './constants';
 import { OrboniController } from './orboni.controller';
 import { orboniPaymentHandler } from './orboni.handler';
 import { OrboniShopResolver } from './orboni.resolver';
@@ -15,6 +16,33 @@ const rawBody = raw({
         (request as unknown as { rawBody?: Buffer }).rawBody = Buffer.from(buffer);
     },
 });
+
+/**
+ * Vendure's scheduled task (3.3+): payments whose webhook was lost or failed,
+ * and paid ones checked for two days, every 15 minutes in the worker. Older
+ * Vendure has no tasks: there `OrboniService.checkPayments()` is the merchant's
+ * to call.
+ */
+function checkTask(): core.ScheduledTask | null {
+    const ScheduledTask = (core as { ScheduledTask?: typeof core.ScheduledTask }).ScheduledTask;
+    if (typeof ScheduledTask !== 'function') {
+        return null;
+    }
+
+    return new ScheduledTask({
+        id: 'orboni-check-payments',
+        description: 'Orboni: records payments whose webhook was lost or failed, and checks paid ones for two days',
+        schedule: (cron) => cron.every(15).minutes(),
+        timeout: '10m',
+        preventOverlap: true,
+        async execute({ injector }) {
+            const result = await injector.get(OrboniService).checkPayments();
+            Logger.verbose(`Payments checked: ${result}`, loggerCtx);
+
+            return result;
+        },
+    });
+}
 
 const shopSchema = gql`
     input OrboniPaymentIntentInput {
@@ -48,7 +76,9 @@ const shopSchema = gql`
  * ```
  *
  * Then add a payment method with the Orboni handler in the dashboard, and an
- * Orboni webhook endpoint at /payments/orboni/<channel token>.
+ * Orboni webhook endpoint at /payments/orboni/<channel token>. On Vendure 3.3+
+ * with a scheduler (DefaultSchedulerPlugin) the plugin's task records what a
+ * lost or failed webhook left out, every 15 minutes in the worker.
  */
 @VendurePlugin({
     imports: [PluginCommonModule],
@@ -57,6 +87,11 @@ const shopSchema = gql`
     configuration: (config) => {
         config.paymentOptions.paymentMethodHandlers.push(orboniPaymentHandler);
         config.apiOptions.middleware.push({ route: `/${WEBHOOK_ROUTE}`, handler: rawBody, beforeListen: true });
+        const task = checkTask();
+        const scheduler = (config as { schedulerOptions?: { tasks?: core.ScheduledTask[] } }).schedulerOptions;
+        if (task && scheduler) {
+            scheduler.tasks = [...(scheduler.tasks ?? []), task];
+        }
 
         return config;
     },
